@@ -1,0 +1,149 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// 128 threads = 4 Wave32 subgroups per (q_head, token_m)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint HEAD_DIM  = 128u;
+const uint Q_HEADS   = 24u;
+const uint KV_DIM    = 1024u;
+const uint NUM_WAVES = 4u;
+
+layout(buffer_reference, scalar) buffer Bf16Buf         { uint16_t v[]; };
+layout(buffer_reference, scalar) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, scalar) readonly buffer StepStateBuf {
+    uint cur_pos;
+    uint active_m;
+    uint accepted_len;
+    uint next_tokens[8];
+};
+
+layout(push_constant, scalar) uniform PushAttn {
+    StepStateBuf step_state;
+    Bf16Buf      q_buf;           // [M, 24, 128] bf16 (already Q-RMSNormed)
+    Bf16Buf      kv_cache_k;      // Local: [1024, 8, 128] | Global: [max_ctx, 8, 128] bf16
+    Bf16Buf      kv_cache_v;      // Local: [1024, 8, 128] | Global: [max_ctx, 8, 128] bf16
+    Bf16Buf      rel_pos_logits;  // [M, 24, 1024] bf16 pre-projected Q @ W_rel (index by dist = t - s)
+    Bf16Buf      sink_logits;     // [M, 24] bf16 per-token/per-head sink logit
+    Bf16Buf      attn_gate_raw;   // [M, 24, 128] bf16 pre-sigmoid output gate projection
+    Bf16Buf      attn_out;        // [M, 24, 128] bf16 -> fed into W_o GEMV/WMMA
+    uint         is_global;       // 0 = SWA 1024 ring, 1 = full causal [0..=t]
+    float        inv_sqrt_d;      // 1.0 / sqrt(128.0) = 0.0883883476
+    float        attn_temp_scale; // 0.0 on SWA; log(pos+1) SSMax scale factor on global if enabled
+    float        attn_temp_floor; // floor scale (e.g. 1.0 or 8192.0 per config.json)
+} pc;
+
+float bf16_to_f32(uint16_t b) { return uintBitsToFloat(uint(b) << 16); }
+uint16_t f32_to_bf16(float x) {
+    uint bits = floatBitsToUint(x);
+    if ((bits & 0x7FFFFFFFu) <= 0x7F800000u) bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uint16_t(bits >> 16);
+}
+
+shared float s_m[NUM_WAVES];
+shared float s_l[NUM_WAVES];
+shared float s_v[NUM_WAVES][HEAD_DIM];
+
+void main() {
+    const uint qh = gl_WorkGroupID.x; // 0..23
+    const uint m  = gl_WorkGroupID.y; // 0..active_m-1
+    if (m >= pc.step_state.active_m) return;
+
+    const uint wave_id = gl_SubgroupID;           // 0..3
+    const uint lane    = gl_SubgroupInvocationID; // 0..31
+    const uint kvh     = qh / 3u;                 // GQA 24Q : 8KV (group size = 3)
+    const uint t       = pc.step_state.cur_pos + m;
+
+    // Optional log(pos) attention temperature sharpening on global layers
+    float tau = 1.0;
+    if (pc.is_global != 0u && pc.attn_temp_scale > 0.0) {
+        tau = 1.0 + pc.attn_temp_scale * log(max(1.0, float(t + 1u) / pc.attn_temp_floor));
+    }
+    const float q_scale = pc.inv_sqrt_d * tau;
+
+    // Load Q[m, qh, 0..127] into 4 VGPRs per lane
+    const uint q_base = (m * Q_HEADS + qh) * HEAD_DIM;
+    float q_reg[4];
+    [[unroll]]
+    for (uint i = 0u; i < 4u; ++i) {
+        q_reg[i] = bf16_to_f32(pc.q_buf.v[q_base + lane + i * 32u]) * q_scale;
+    }
+
+    // Causal window bounds: SWA looks back at most 1024 tokens inclusive ([t-1023 .. t])
+    const uint s_start = (pc.is_global != 0u) ? 0u : ((t >= 1023u) ? (t - 1023u) : 0u);
+
+    // Wave 0 seeds online softmax with the learned SINK logit (contributes to denom, V = 0)!
+    // Waves 1..3 start empty (-inf, 0.0) so the sink isn't counted 4 times during wave merge.
+    float sink_l = bf16_to_f32(pc.sink_logits.v[m * Q_HEADS + qh]);
+    float m_run  = (wave_id == 0u) ? sink_l : -1.0e30;
+    float l_run  = (wave_id == 0u) ? 1.0    : 0.0;
+    float v_acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint s = s_start + wave_id; s <= t; s += NUM_WAVES) {
+        const uint kv_slot = (pc.is_global != 0u) ? s : (s & 1023u);
+        const uint kv_base = kv_slot * KV_DIM + kvh * HEAD_DIM;
+
+        float dot_qk = 0.0;
+        [[unroll]]
+        for (uint i = 0u; i < 4u; ++i) {
+            float k_val = bf16_to_f32(pc.kv_cache_k.v[kv_base + lane + i * 32u]);
+            dot_qk += q_reg[i] * k_val;
+        }
+        float score = subgroupAdd(dot_qk);
+
+        // Relative position bias applies ONLY within 1024 tokens; literally 0 beyond 1024!
+        const uint dist = t - s;
+        if (dist < 1024u) {
+            score += bf16_to_f32(pc.rel_pos_logits.v[(m * Q_HEADS + qh) * 1024u + dist]);
+        }
+
+        float m_new = max(m_run, score);
+        float alpha = exp(m_run - m_new);
+        float p     = exp(score - m_new);
+        l_run       = l_run * alpha + p;
+        m_run       = m_new;
+
+        [[unroll]]
+        for (uint i = 0u; i < 4u; ++i) {
+            float v_val = bf16_to_f32(pc.kv_cache_v.v[kv_base + lane + i * 32u]);
+            v_acc[i] = v_acc[i] * alpha + p * v_val;
+        }
+    }
+
+    // ---- Cross-Wave Online Softmax Reduction in LDS ----
+    if (lane == 0u) {
+        s_m[wave_id] = m_run;
+        s_l[wave_id] = l_run;
+    }
+    [[unroll]]
+    for (uint i = 0u; i < 4u; ++i) {
+        s_v[wave_id][lane + i * 32u] = v_acc[i];
+    }
+    barrier();
+
+    // All 128 threads cooperatively reduce the 4 waves (1 dimension per thread!)
+    const uint d = gl_LocalInvocationID.x; // 0..127
+    float m_glob = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+    float l_glob = 0.0;
+    float out_d  = 0.0;
+
+    [[unroll]]
+    for (uint w = 0u; w < NUM_WAVES; ++w) {
+        float scale = exp(s_m[w] - m_glob);
+        l_glob += s_l[w] * scale;
+        out_d  += s_v[w][d] * scale;
+    }
+
+    float normed_v = out_d / max(l_glob, 1.0e-20);
+
+    // Apply per-channel sigmoid attention output gate before W_o
+    float g_raw = bf16_to_f32(pc.attn_gate_raw.v[q_base + d]);
+    float gate  = 1.0 / (1.0 + exp(-g_raw));
+
+    pc.attn_out.v[q_base + d] = f32_to_bf16(normed_v * gate);
+}

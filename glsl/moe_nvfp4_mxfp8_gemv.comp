@@ -1,0 +1,205 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// 256 threads = 8 Wave32 subgroups -> 1 Wave32 computes 1 output row!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Exact 2 * E2M1 signed integer magnitudes for nibble 0..7: {0, 1, 2, 3, 4, 6, 8, 12}
+const int E2M1_X2_LUT[8] = int[8](0, 1, 2, 3, 4, 6, 8, 12);
+
+layout(buffer_reference, scalar) readonly buffer U32RoBuf { uint v[]; };
+layout(buffer_reference, scalar) readonly buffer U8RoBuf  { uint8_t v[]; };
+layout(buffer_reference, scalar) readonly buffer F32RoBuf { float v[]; };
+layout(buffer_reference, scalar) buffer F32Buf            { float v[]; };
+layout(buffer_reference, scalar) buffer Bf16Buf           { uint16_t v[]; };
+layout(buffer_reference, scalar) readonly buffer Top8Buf  {
+    uint  expert_id[256 * 8];
+    float weight[256 * 8];
+};
+
+// Q8_16 activation buffer: 16 int8s packed as 4 x uint32 + 1 fp32 scale per 16-elem block
+struct Q8Block16 {
+    uint  qs[4];
+    float d;     // max_abs / 127.0
+};
+layout(buffer_reference, scalar) buffer Q8ActBuf { Q8Block16 blk[]; };
+
+layout(push_constant, scalar) uniform PushMoeGemv {
+    Top8Buf   top8;
+    Q8ActBuf  act_in;         // Stage 0: [2304/16 = 144] | Stage 1: [8, 1152/16 = 72]
+    Q8ActBuf  inter_q8_out;   // Stage 0 output: [8, 72] Q8_16 blocks
+    F32Buf    down_accum;     // Stage 1 output: [8, 2304] fp32 (reduced to conv_ring)
+
+    // Expert slab SoA pointers for [128, rows_per_exp, K]
+    U32RoBuf  w_data_a;       // Gate (Stage 0) or Down (Stage 1) packed weights
+    U8RoBuf   w_scale_a;      // E4M3 (NVFP4: 1B/16) or E8M0 (MXFP8: 1B/32)
+    F32RoBuf  w_gscale_a;     // [128] per-expert global FP32 scale (1.0 for MXFP8)
+
+    U32RoBuf  w_data_b;       // Up weights (Stage 0 only)
+    U8RoBuf   w_scale_b;
+    F32RoBuf  w_gscale_b;
+
+    uint      K;              // 2304 (Stage 0) or 1152 (Stage 1)
+    uint      N;              // 1152 (Stage 0) or 2304 (Stage 1)
+    uint      stage;          // 0 = Fused Gate+Up+SiTU->Q8_16, 1 = Weighted Down
+    uint      quant_format;   // 0 = NVFP4_SOA, 1 = MXFP8_SOA
+} pc;
+
+// Fast branchless FP8 E4M3 (FN format: S.E4.M3, bias 7) -> FP32 decoder
+float decode_e4m3(uint b) {
+    uint sign = (b & 0x80u) << 24;
+    uint exp  = (b >> 3) & 0x0Fu;
+    uint mant = b & 0x07u;
+    if (exp == 0u) {
+        // Subnormal: (-1)^s * 2^-6 * (mant / 8) = (-1)^s * mant * 2^-9
+        return uintBitsToFloat(sign) + (sign != 0u ? -1.0 : 1.0) * float(mant) * (1.0 / 512.0);
+    }
+    // Normal: bias 7 -> IEEE-754 bias 127 (+120)
+    uint f32_bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    return uintBitsToFloat(f32_bits);
+}
+
+// Pack four 4-bit E2M1 nibbles (low 16 bits of `nib16`) into packed signed int8x4 (2 * E2M1)
+uint unpack_nvfp4_x2_i8x4(uint nib16) {
+    uint packed = 0u;
+    [[unroll]]
+    for (uint i = 0u; i < 4u; ++i) {
+        uint n   = (nib16 >> (i * 4u)) & 0x0Fu;
+        int  mag = E2M1_X2_LUT[n & 0x07u];
+        int  val = ((n & 0x08u) != 0u) ? -mag : mag;
+        packed  |= (uint(val) & 0xFFu) << (i * 8u);
+    }
+    return packed;
+}
+
+float compute_row_dot(
+    U32RoBuf w_data, U8RoBuf w_scale, float gscale,
+    uint exp_id, uint row, uint act_blk_offset, uint lane
+) {
+    const uint num_blk16 = pc.K / 16u; // 144 or 72 (stride by 32 lanes!)
+    const uint row_idx   = exp_id * pc.N + row;
+    float acc = 0.0;
+
+    if (pc.quant_format == 0u) {
+        // ---- NVFP4 Path: 16 weights = two u32s + 1 E4M3 scale byte ----
+        const uint u32_row_base = row_idx * (num_blk16 * 2u);
+        const uint sc_row_base  = row_idx * num_blk16;
+
+        for (uint b16 = lane; b16 < num_blk16; b16 += 32u) {
+            Q8Block16 act = pc.act_in.blk[act_blk_offset + b16];
+            uint w0 = w_data.v[u32_row_base + b16 * 2u + 0u];
+            uint w1 = w_data.v[u32_row_base + b16 * 2u + 1u];
+
+            int isum = 0;
+            isum = dotPacked4x8AccSatEXT(unpack_nvfp4_x2_i8x4(w0 & 0xFFFFu), act.qs[0], isum);
+            isum = dotPacked4x8AccSatEXT(unpack_nvfp4_x2_i8x4(w0 >> 16),     act.qs[1], isum);
+            isum = dotPacked4x8AccSatEXT(unpack_nvfp4_x2_i8x4(w1 & 0xFFFFu), act.qs[2], isum);
+            isum = dotPacked4x8AccSatEXT(unpack_nvfp4_x2_i8x4(w1 >> 16),     act.qs[3], isum);
+
+            // 0.5 cancels the 2x E2M1 integer scaling factor!
+            float s_blk = decode_e4m3(uint(w_scale.v[sc_row_base + b16]));
+            acc += float(isum) * (0.5 * s_blk * gscale * act.d);
+        }
+    } else {
+        // ---- MXFP8 Path (Layers 20..23): 32 E4M3 weights + 1 E8M0 scale byte ----
+        const uint num_blk32    = pc.K / 32u;
+        const uint u32_row_base = row_idx * (num_blk32 * 8u);
+        const uint sc_row_base  = row_idx * num_blk32;
+
+        for (uint b32 = lane; b32 < num_blk32; b32 += 32u) {
+            // E8M0 -> IEEE-754 FP32 is a single 23-bit left shift!
+            uint  e8m0  = uint(w_scale.v[sc_row_base + b32]);
+            float s_blk = uintBitsToFloat(e8m0 << 23);
+            float bsum  = 0.0;
+
+            [[unroll]]
+            for (uint half_b = 0u; half_b < 2u; ++half_b) {
+                Q8Block16 act = pc.act_in.blk[act_blk_offset + b32 * 2u + half_b];
+                float sub = 0.0;
+                [[unroll]]
+                for (uint u = 0u; u < 4u; ++u) {
+                    uint w4 = w_data.v[u32_row_base + b32 * 8u + half_b * 4u + u];
+                    uint a4 = act.qs[u];
+                    [[unroll]]
+                    for (uint byte_i = 0u; byte_i < 4u; ++byte_i) {
+                        float wf = decode_e4m3((w4 >> (byte_i * 8u)) & 0xFFu);
+                        int   ai = bitfieldExtract(int(a4), int(byte_i * 8u), 8);
+                        sub += wf * float(ai);
+                    }
+                }
+                bsum += sub * act.d;
+            }
+            acc += bsum * s_blk;
+        }
+    }
+    return subgroupAdd(acc);
+}
+
+shared float s_situ_row[16]; // 8 waves -> quantize 8 rows into half-blocks or stage 16-row tile
+
+void main() {
+    const uint wave_id = gl_SubgroupID;           // 0..7 (8 rows per workgroup)
+    const uint lane    = gl_SubgroupInvocationID; // 0..31
+    const uint slot    = gl_WorkGroupID.y;        // 0..7 (selected expert slot)
+    const uint exp_id  = pc.top8.expert_id[slot];
+    const float exp_w  = pc.top8.weight[slot];
+
+    if (pc.stage == 0u) {
+        // Launch Stage 0 with 16 rows per workgroup (2 rows per wave) so 16 outputs form 1 Q8Block16!
+        const uint base_row = gl_WorkGroupID.x * 16u;
+        float my_val = 0.0;
+
+        [[unroll]]
+        for (uint r_sub = 0u; r_sub < 2u; ++r_sub) {
+            const uint row = base_row + wave_id * 2u + r_sub;
+            float g = compute_row_dot(pc.w_data_a, pc.w_scale_a, pc.w_gscale_a.v[exp_id], exp_id, row, 0u, lane);
+            float u = compute_row_dot(pc.w_data_b, pc.w_scale_b, pc.w_gscale_b.v[exp_id], exp_id, row, 0u, lane);
+
+            if (lane == 0u) {
+                // Softcapped SwiGLU (SiTU): 4*tanh(g/4)*sigmoid(g_cap) * 25*tanh(u/25)
+                float g_cap = 4.0  * tanh(g * 0.25);
+                float u_cap = 25.0 * tanh(u * 0.04);
+                float situ  = (g_cap / (1.0 + exp(-g_cap))) * u_cap;
+                s_situ_row[wave_id * 2u + r_sub] = situ;
+            }
+        }
+        barrier();
+
+        // Wave 0 lanes 0..15 quantize the 16-element intermediate block into Q8Block16
+        if (wave_id == 0u && lane < 16u) {
+            float v = s_situ_row[lane];
+            float max_a = subgroupClusteredMax(abs(v), 16u);
+            float d     = max_a / 127.0;
+            float inv_d = (max_a > 0.0) ? (127.0 / max_a) : 0.0;
+            int   qi    = clamp(int(roundEven(v * inv_d)), -127, 127);
+
+            // Pack 4 adjacent lanes into uint32 via subgroupShuffle
+            uint b0 = uint(qi) & 0xFFu;
+            uint b1 = uint(subgroupShuffleXor(qi, 1u)) & 0xFFu;
+            uint b2 = uint(subgroupShuffleXor(qi, 2u)) & 0xFFu;
+            uint b3 = uint(subgroupShuffleXor(qi, 3u)) & 0xFFu;
+            if ((lane & 3u) == 0u) {
+                uint out_idx = slot * (pc.N / 16u) + gl_WorkGroupID.x;
+                pc.inter_q8_out.blk[out_idx].qs[lane >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                if (lane == 0u) {
+                    pc.inter_q8_out.blk[out_idx].d = d;
+                }
+            }
+        }
+    } else {
+        // Stage 1: Down projection [2304, 1152], grid_x = 2304 / 8 = 288
+        const uint row = gl_WorkGroupID.x * 8u + wave_id;
+        const uint act_off = slot * (pc.K / 16u);
+        float down = compute_row_dot(pc.w_data_a, pc.w_scale_a, pc.w_gscale_a.v[exp_id], exp_id, row, act_off, lane);
+        if (lane == 0u) {
+            pc.down_accum.v[slot * pc.N + row] = down * exp_w;
+        }
+    }
+}

@@ -1,0 +1,170 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// 128 threads = 1 thread per expert (4 Wave32s)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint D_MODEL   = 2304u;
+const uint N_EXPERTS = 128u;
+const uint TOP_K     = 8u;
+
+layout(buffer_reference, scalar) readonly buffer Bf16RoBuf { uint16_t v[]; };
+layout(buffer_reference, scalar) readonly buffer F32RoBuf  { float v[]; };
+layout(buffer_reference, scalar) readonly buffer StepStateBuf {
+    uint cur_pos;
+    uint active_m;
+    uint accepted_len;
+    uint next_tokens[8];
+};
+
+// Direct M=1 lookup table + M>1 WMMA indirect bucketing metadata
+layout(buffer_reference, scalar) buffer Top8Buf {
+    uint  expert_id[256 * 8];
+    float weight[256 * 8];
+};
+
+layout(buffer_reference, scalar) buffer BucketBuf {
+    // VkDispatchIndirectCommand for Gate+Up WMMA and Down WMMA
+    uint gate_up_x; uint gate_up_y; uint gate_up_z;
+    uint down_x;    uint down_y;    uint down_z;
+    uint active_expert_ids[128];     // Compact list of unique active experts [0..num_uniq-1]
+    uint expert_tile_offs[129];      // Prefix sum of 16-row WMMA M-tiles per active expert
+    uint expert_tok_counts[128];     // Exact token count assigned to active expert idx
+    uint bucket_tok_idx[256 * 16];   // Padded token m indices (0xFFFFFFFF for padded lanes)
+    float bucket_tok_w[256 * 16];    // Corresponding normalized router weight
+};
+
+layout(push_constant, scalar) uniform PushRouter {
+    StepStateBuf step_state;
+    Bf16RoBuf    u_moe;          // [M, 2304] bf16 normed (+ loop-message-merged) MoE input
+    F32RoBuf     router_w;       // [128, 2304] fp32 (or bf16) router matrix
+    F32RoBuf     sel_bias;       // [128] fp32 e_score_correction_bias
+    Top8Buf      top8_out;
+    BucketBuf    buckets;
+    uint         gate_up_n_tiles;// (2 * 1152) / 16 = 144 tiles of 16 cols
+    uint         down_n_tiles;   // 2304 / 16 = 144 tiles of 16 cols
+    float        routing_scale;  // 8.0
+} pc;
+
+float bf16_to_f32(uint16_t b) { return uintBitsToFloat(uint(b) << 16); }
+
+shared float s_sel_score[N_EXPERTS];
+shared float s_raw_sig[N_EXPERTS];
+shared uint  s_exp_counts[N_EXPERTS];
+shared uint  s_exp_write_cursor[N_EXPERTS];
+shared uint  s_compact_slot[N_EXPERTS];
+shared uint  s_num_uniq;
+shared uint  s_total_mtiles;
+
+void main() {
+    const uint e = gl_LocalInvocationID.x; // 0..127 (1 thread = 1 expert!)
+    const uint M = pc.step_state.active_m;
+
+    s_exp_counts[e] = 0u;
+    if (e == 0u) {
+        s_num_uniq     = 0u;
+        s_total_mtiles = 0u;
+    }
+    barrier();
+
+    // ---- Step 1: Score 128 experts & select Top-8 for each token m in 0..M-1 ----
+    const float bias_e = pc.sel_bias.v[e];
+    const uint  w_row  = e * D_MODEL;
+
+    for (uint m = 0u; m < M; ++m) {
+        const uint x_base = m * D_MODEL;
+        float acc = 0.0;
+        for (uint c = 0u; c < D_MODEL; ++c) {
+            acc += pc.router_w.v[w_row + c] * bf16_to_f32(pc.u_moe.v[x_base + c]);
+        }
+        float sig = 1.0 / (1.0 + exp(-acc));
+        s_raw_sig[e]   = sig;
+        s_sel_score[e] = sig + bias_e;
+        barrier();
+
+        // Thread 0 picks exact Top-8 with deterministic low-index tie-break
+        if (e == 0u) {
+            uint  picked_id[TOP_K];
+            float picked_raw[TOP_K];
+            float raw_sum = 0.0;
+
+            [[unroll]]
+            for (uint k = 0u; k < TOP_K; ++k) {
+                float best_s = -1.0e30;
+                uint  best_i = 0u;
+                for (uint i = 0u; i < N_EXPERTS; ++i) {
+                    if (s_sel_score[i] > best_s) {
+                        best_s = s_sel_score[i];
+                        best_i = i;
+                    }
+                }
+                picked_id[k]        = best_i;
+                picked_raw[k]       = s_raw_sig[best_i];
+                raw_sum            += picked_raw[k];
+                s_sel_score[best_i] = -2.0e30; // Mask out selected expert
+                s_exp_counts[best_i] += 1u;
+            }
+
+            float norm_factor = pc.routing_scale / (raw_sum + 1.0e-20);
+            [[unroll]]
+            for (uint k = 0u; k < TOP_K; ++k) {
+                pc.top8_out.expert_id[m * TOP_K + k] = picked_id[k];
+                pc.top8_out.weight[m * TOP_K + k]    = picked_raw[k] * norm_factor;
+            }
+        }
+        barrier();
+    }
+
+    // For M == 1, GEMV reads `top8_out` directly with fixed grid_y = 8; skip bucketing!
+    if (M <= 1u) return;
+
+    // ---- Step 2: Build Padded 16-Row WMMA Buckets + Indirect Dispatch Args ----
+    if (e == 0u) {
+        uint uniq = 0u;
+        uint tile_cursor = 0u;
+        for (uint i = 0u; i < N_EXPERTS; ++i) {
+            uint cnt = s_exp_counts[i];
+            if (cnt > 0u) {
+                uint mtiles = (cnt + 15u) / 16u; // M=8 -> always 1 tile of 16 rows!
+                pc.buckets.active_expert_ids[uniq] = i;
+                pc.buckets.expert_tile_offs[uniq]  = tile_cursor;
+                pc.buckets.expert_tok_counts[uniq] = cnt;
+                s_compact_slot[i]                  = uniq;
+                s_exp_write_cursor[i]              = tile_cursor * 16u;
+
+                // Pre-fill padded slots in the 16-row tile with sentinel 0xFFFFFFFF
+                for (uint p = cnt; p < mtiles * 16u; ++p) {
+                    pc.buckets.bucket_tok_idx[tile_cursor * 16u + p] = 0xFFFFFFFFu;
+                    pc.buckets.bucket_tok_w[tile_cursor * 16u + p]   = 0.0;
+                }
+                tile_cursor += mtiles;
+                uniq += 1u;
+            }
+        }
+        pc.buckets.expert_tile_offs[uniq] = tile_cursor;
+        // Total M-tiles across all active experts drives grid_y of WMMA shaders!
+        pc.buckets.gate_up_x = pc.gate_up_n_tiles;
+        pc.buckets.gate_up_y = tile_cursor;
+        pc.buckets.gate_up_z = 1u;
+        pc.buckets.down_x    = pc.down_n_tiles;
+        pc.buckets.down_y    = tile_cursor;
+        pc.buckets.down_z    = 1u;
+
+        // Scatter (m, weight) pairs sequentially for deterministic ordering
+        for (uint m = 0u; m < M; ++m) {
+            for (uint k = 0u; k < TOP_K; ++k) {
+                uint exp_id = pc.top8_out.expert_id[m * TOP_K + k];
+                float w     = pc.top8_out.weight[m * TOP_K + k];
+                uint dst    = s_exp_write_cursor[exp_id];
+                pc.buckets.bucket_tok_idx[dst] = m;
+                pc.buckets.bucket_tok_w[dst]   = w;
+                s_exp_write_cursor[exp_id]     = dst + 1u;
+            }
+        }
+    }
+}

@@ -1,0 +1,422 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// 256 threads = 8 Wave32 subgroups -> 2304 / 256 = EXACTLY 9 elements/thread!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint D_MODEL    = 2304u;
+const uint STRIDE_N   = 9u;     // 2304 / 256
+const uint NUM_WAVES  = 8u;     // 256 / 32 (enforced via VK_EXT_subgroup_size_control)
+const uint MAX_BLOCKS = 5u;     // Up to 4 completed 6-layer blocks + 1 partial block
+const uint RANK_MSG   = 64u;
+const uint RING_MASK  = 15u;    // 16-slot rollback-free conv history ring
+
+// Mode bitflags in push constants
+const uint FLAG_HAS_PRIOR_SUBLAYER = 1u << 0; // Run 4-tap short conv + partial accum first
+const uint FLAG_FINALIZE_BLOCK     = 1u << 1; // End of 6-layer block: zero next partial slot
+const uint FLAG_RESET_TO_PRELUDE   = 1u << 2; // Start of Core Pass 2 / 3: seed from prelude_out
+const uint FLAG_SAVE_PRELUDE       = 1u << 3; // End of Visit 5: snapshot prelude_out
+const uint FLAG_MERGE_LOOP_MSG     = 1u << 4; // Visits 18..41: inject rank-64 cross-pass message
+const uint FLAG_WRITE_DSPARK_TAP   = 1u << 5; // Export normalized hidden state to dspark_taps
+
+// ---- BDA Pointer Types (bf16 stored as uint16_t for exact bit control) ----
+layout(buffer_reference, scalar) buffer Bf16Buf  { uint16_t v[]; };
+layout(buffer_reference, scalar) readonly buffer F32RoBuf { float v[]; };
+
+layout(buffer_reference, scalar) readonly buffer StepStateBuf {
+    uint cur_pos;
+    uint active_m;
+    uint accepted_len;
+    uint next_tokens[8];
+};
+
+layout(push_constant, scalar) uniform PushArgs {
+    StepStateBuf step_state;
+
+    // Conv ring for current visit & sublayer: [16, 2304] bf16 (pre-populated for pos+0..pos+M-1)
+    Bf16Buf      conv_ring;      // Base pointer already offset to [visit][sublayer_kind]
+    F32RoBuf     conv_weight;    // [4, 2304] fp32 depthwise causal taps (0=curr, 1..3=lags)
+    F32RoBuf     conv_bias;      // [2304] fp32 (or zero buffer if biasless)
+
+    // Block Attention Residual state: [5, M_max, 2304] bf16
+    Bf16Buf      block_stack;
+    Bf16Buf      prelude_out;    // [M_max, 2304] bf16
+    F32RoBuf     depth_query;    // [2304] fp32 learned depth-attention query
+    F32RoBuf     sub_rms_weight; // [2304] fp32 target sublayer RMSNorm scale
+
+    // Core Pass 2 & 3 Rank-64 Cross-Loop Message weights & state
+    Bf16Buf      prev_core_blks; // [2, M_max, 2304] bf16 from Pass (p - 1)
+    F32RoBuf     msg_blk_query;  // [2304] fp32 query over the 2 prior core blocks
+    F32RoBuf     msg_rms_weight; // [2304] fp32 pre-projection RMSNorm scale
+    Bf16Buf      msg_w_down;     // [64, 2304] bf16 (row-major: r * 2304 + c)
+    Bf16Buf      msg_w_up;       // [2304, 64] bf16 (row-major: c * 64 + r)
+    F32RoBuf     msg_gate_keep;  // [2304] fp32 per-channel keep gate
+    F32RoBuf     msg_gate_add;   // [2304] fp32 per-channel add gate
+
+    // Outputs: primary BF16 output ( plus optional second Q/K/V gated branch or DSpark tap)
+    Bf16Buf      out_normed;     // [M_max, 2304] bf16 -> fed into Attn / MoE GEMM
+    Bf16Buf      dspark_tap_out; // [M_max, 2304] bf16 (points to tap slot 0..3 when active)
+
+    uint         m_stride;       // M_max (e.g., 256) used to stride block_stack[b][m]
+    uint         num_completed;  // Completed 6-layer blocks currently on stack (0..4)
+    uint         flags;
+    float        rms_eps;        // Typically 1e-6
+} pc;
+
+// ---- Fast IEEE-754 BF16 <-> FP32 Helpers (RNE rounding on store) ----
+float bf16_to_f32(uint16_t b) {
+    return uintBitsToFloat(uint(b) << 16);
+}
+
+uint16_t f32_to_bf16(float x) {
+    uint bits = floatBitsToUint(x);
+    // Round-to-nearest-even (+ 0x7FFF + lsb), preserving NaNs
+    if ((bits & 0x7FFFFFFFu) <= 0x7F800000u) {
+        uint lsb = (bits >> 16) & 1u;
+        bits += 0x7FFFu + lsb;
+    }
+    return uint16_t(bits >> 16);
+}
+
+// ---- Shared Memory (~9.6 KiB total -> high CU occupancy!) ----
+shared float s_wave_red[NUM_WAVES * 2u]; // Up to 2 simultaneous scalar reductions across 8 waves
+shared float s_bcast_scalars[16];        // Broadcast RMS inv-scales & softmax weights
+shared float s_vec[D_MODEL];             // 9.0 KiB scratch for rank-64 matvec input broadcast
+shared float s_rank64[RANK_MSG];         // 256 B projected rank-64 message vector
+
+// Reduces 1 float across all 256 threads (8 Wave32s) -> returns result in thread 0
+float workgroup_sum(float val, uint slot_offset) {
+    float wsum = subgroupAdd(val);
+    if (subgroupElect()) {
+        s_wave_red[slot_offset + gl_SubgroupID] = wsum;
+    }
+    barrier();
+    float total = 0.0;
+    if (gl_SubgroupID == 0u) {
+        float v = (gl_SubgroupInvocationID < NUM_WAVES)
+                ? s_wave_red[slot_offset + gl_SubgroupInvocationID]
+                : 0.0;
+        total = subgroupAdd(v);
+    }
+    return total;
+}
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    if (m >= pc.step_state.active_m) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint pos = pc.step_state.cur_pos + m;
+    const uint tok_base = m * D_MODEL;
+    const uint blk_stride = pc.m_stride * D_MODEL;
+
+    // =========================================================================
+    // STAGE 1: 4-Tap Causal Short Conv + Partial Block Residual Update
+    // =========================================================================
+    uint active_completed = pc.num_completed;
+
+    if ((pc.flags & FLAG_HAS_PRIOR_SUBLAYER) != 0u) {
+        const uint r0 = (pos - 0u) & RING_MASK;
+        const uint r1 = (pos - 1u) & RING_MASK;
+        const uint r2 = (pos - 2u) & RING_MASK;
+        const uint r3 = (pos - 3u) & RING_MASK;
+
+        const bool valid1 = (pos >= 1u);
+        const bool valid2 = (pos >= 2u);
+        const bool valid3 = (pos >= 3u);
+
+        const uint partial_base = active_completed * blk_stride + tok_base;
+
+        [[unroll]]
+        for (uint s = 0u; s < STRIDE_N; ++s) {
+            const uint c = tid + s * 256u;
+
+            float x0 = bf16_to_f32(pc.conv_ring.v[r0 * D_MODEL + c]);
+            float x1 = valid1 ? bf16_to_f32(pc.conv_ring.v[r1 * D_MODEL + c]) : 0.0;
+            float x2 = valid2 ? bf16_to_f32(pc.conv_ring.v[r2 * D_MODEL + c]) : 0.0;
+            float x3 = valid3 ? bf16_to_f32(pc.conv_ring.v[r3 * D_MODEL + c]) : 0.0;
+
+            float conv_y = pc.conv_bias.v[c]
+                         + x0 * pc.conv_weight.v[0u * D_MODEL + c]
+                         + x1 * pc.conv_weight.v[1u * D_MODEL + c]
+                         + x2 * pc.conv_weight.v[2u * D_MODEL + c]
+                         + x3 * pc.conv_weight.v[3u * D_MODEL + c];
+
+            // Accumulate into running partial block slot
+            float prev_partial = bf16_to_f32(pc.block_stack.v[partial_base + c]);
+            float updated = prev_partial + conv_y;
+            pc.block_stack.v[partial_base + c] = f32_to_bf16(updated);
+
+            if ((pc.flags & FLAG_SAVE_PRELUDE) != 0u) {
+                pc.prelude_out.v[tok_base + c] = f32_to_bf16(updated);
+            }
+        }
+
+        // If we just finished a 6-layer block, promote partial -> completed & zero next partial
+        if ((pc.flags & FLAG_FINALIZE_BLOCK) != 0u) {
+            active_completed += 1u;
+            if ((pc.flags & FLAG_RESET_TO_PRELUDE) != 0u) {
+                // Core Pass 2 / 3 boundary: reset stack[0] from saved H_prelude, zero stack[1]
+                [[unroll]]
+                for (uint s = 0u; s < STRIDE_N; ++s) {
+                    const uint c = tid + s * 256u;
+                    pc.block_stack.v[0u * blk_stride + tok_base + c] = pc.prelude_out.v[tok_base + c];
+                    pc.block_stack.v[1u * blk_stride + tok_base + c] = uint16_t(0u);
+                }
+                active_completed = 1u;
+            } else if (active_completed < MAX_BLOCKS) {
+                const uint next_partial = active_completed * blk_stride + tok_base;
+                [[unroll]]
+                for (uint s = 0u; s < STRIDE_N; ++s) {
+                    pc.block_stack.v[next_partial + tid + s * 256u] = uint16_t(0u);
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // STAGE 2: Block-Attention-Residual Softmax Depth Mix (FP32)
+    // =========================================================================
+    // Total depth candidates = active_completed + 1 (if partial block is non-zero;
+    // at very start of a new block before Attn runs, partial==0 so only completed blocks participate,
+    // unless active_completed == 0 at Visit 0 where partial holds token embedding).
+    const bool include_partial = (active_completed == 0u) || ((pc.flags & FLAG_FINALIZE_BLOCK) == 0u);
+    const uint num_depth = include_partial ? (active_completed + 1u) : active_completed;
+
+    // Cache the 9 channels of each depth block in VGPRs (5 * 9 = 45 VGPRs -> well inside 128 VGPR cap!)
+    float blk_reg[MAX_BLOCKS][STRIDE_N];
+    float q_reg[STRIDE_N];
+
+    [[unroll]]
+    for (uint s = 0u; s < STRIDE_N; ++s) {
+        q_reg[s] = pc.depth_query.v[tid + s * 256u];
+    }
+
+    for (uint b = 0u; b < num_depth; ++b) {
+        const uint base = b * blk_stride + tok_base;
+        float sq_sum = 0.0;
+        float q_dot  = 0.0;
+
+        [[unroll]]
+        for (uint s = 0u; s < STRIDE_N; ++s) {
+            float val = bf16_to_f32(pc.block_stack.v[base + tid + s * 256u]);
+            blk_reg[b][s] = val;
+            sq_sum += val * val;
+            q_dot  += val * q_reg[s];
+        }
+
+        // Fuse both reductions (sum-of-squares and query dot) across the 8 waves
+        float w_sq  = subgroupAdd(sq_sum);
+        float w_dot = subgroupAdd(q_dot);
+        if (subgroupElect()) {
+            s_wave_red[gl_SubgroupID]             = w_sq;
+            s_wave_red[NUM_WAVES + gl_SubgroupID] = w_dot;
+        }
+        barrier();
+
+        if (gl_SubgroupID == 0u) {
+            float v_sq  = (gl_SubgroupInvocationID < NUM_WAVES) ? s_wave_red[gl_SubgroupInvocationID] : 0.0;
+            float v_dot = (gl_SubgroupInvocationID < NUM_WAVES) ? s_wave_red[NUM_WAVES + gl_SubgroupInvocationID] : 0.0;
+            float tot_sq  = subgroupAdd(v_sq);
+            float tot_dot = subgroupAdd(v_dot);
+            if (gl_SubgroupInvocationID == 0u) {
+                float inv_rms = inversesqrt(tot_sq / float(D_MODEL) + pc.rms_eps);
+                s_bcast_scalars[b]              = inv_rms;
+                s_bcast_scalars[MAX_BLOCKS + b] = tot_dot * inv_rms; // Pre-RMSNormed dot logit!
+            }
+        }
+        barrier();
+    }
+
+    // Thread 0 computes exact FP32 Softmax over num_depth <= 5 logits
+    if (tid == 0u) {
+        float max_l = s_bcast_scalars[MAX_BLOCKS];
+        for (uint b = 1u; b < num_depth; ++b) {
+            max_l = max(max_l, s_bcast_scalars[MAX_BLOCKS + b]);
+        }
+        float exp_sum = 0.0;
+        for (uint b = 0u; b < num_depth; ++b) {
+            float e = exp(s_bcast_scalars[MAX_BLOCKS + b] - max_l);
+            s_bcast_scalars[MAX_BLOCKS + b] = e;
+            exp_sum += e;
+        }
+        float inv_sum = 1.0 / exp_sum;
+        for (uint b = 0u; b < num_depth; ++b) {
+            // Note: depth mix weights the RAW or RMS-normed block per reference spec;
+            // multiply by inv_sum (and s_bcast_scalars[b] if mixing normed states)
+            s_bcast_scalars[b] = s_bcast_scalars[MAX_BLOCKS + b] * inv_sum;
+        }
+    }
+    barrier();
+
+    // Mix across depth slots in registers
+    float h_mix[STRIDE_N];
+    [[unroll]]
+    for (uint s = 0u; s < STRIDE_N; ++s) {
+        h_mix[s] = 0.0;
+    }
+    for (uint b = 0u; b < num_depth; ++b) {
+        float alpha = s_bcast_scalars[b];
+        [[unroll]]
+        for (uint s = 0u; s < STRIDE_N; ++s) {
+            h_mix[s] += alpha * blk_reg[b][s];
+        }
+    }
+
+    // =========================================================================
+    // STAGE 3: Sublayer RMSNorm (+ Optional DSpark Tap Export)
+    // =========================================================================
+    float mix_sq = 0.0;
+    [[unroll]]
+    for (uint s = 0u; s < STRIDE_N; ++s) {
+        // Round through BF16 boundary before sublayer RMSNorm to match reference tensor graph
+        h_mix[s] = bf16_to_f32(f32_to_bf16(h_mix[s]));
+        mix_sq += h_mix[s] * h_mix[s];
+    }
+
+    float tot_mix_sq = workgroup_sum(mix_sq, 0u);
+    if (tid == 0u) {
+        s_bcast_scalars[0] = inversesqrt(tot_mix_sq / float(D_MODEL) + pc.rms_eps);
+    }
+    barrier();
+
+    const float sub_inv_rms = s_bcast_scalars[0];
+    float h_normed[STRIDE_N];
+
+    [[unroll]]
+    for (uint s = 0u; s < STRIDE_N; ++s) {
+        const uint c = tid + s * 256u;
+        h_normed[s] = h_mix[s] * sub_inv_rms * pc.sub_rms_weight.v[c];
+        if ((pc.flags & FLAG_WRITE_DSPARK_TAP) != 0u) {
+            pc.dspark_tap_out.v[tok_base + c] = f32_to_bf16(h_normed[s]);
+        }
+    }
+
+    // =========================================================================
+    // STAGE 4: Core Pass 2 & 3 Rank-64 Gated Loop Message Merge (No-FMA FP32!)
+    // =========================================================================
+    if ((pc.flags & FLAG_MERGE_LOOP_MSG) != 0u) {
+        // 4a. Softmax mix over Pass (p - 1)'s 2 completed core blocks
+        float p0[STRIDE_N];
+        float p1[STRIDE_N];
+        float sq0 = 0.0, dot0 = 0.0, sq1 = 0.0, dot1 = 0.0;
+
+        [[unroll]]
+        for (uint s = 0u; s < STRIDE_N; ++s) {
+            const uint c = tid + s * 256u;
+            float mq = pc.msg_blk_query.v[c];
+            float v0 = bf16_to_f32(pc.prev_core_blks.v[0u * blk_stride + tok_base + c]);
+            float v1 = bf16_to_f32(pc.prev_core_blks.v[1u * blk_stride + tok_base + c]);
+            p0[s] = v0; p1[s] = v1;
+            sq0 += v0 * v0; dot0 += v0 * mq;
+            sq1 += v1 * v1; dot1 += v1 * mq;
+        }
+
+        float tot_sq0  = workgroup_sum(sq0, 0u);
+        if (tid == 0u) s_bcast_scalars[0] = tot_sq0;
+        barrier();
+        float tot_dot0 = workgroup_sum(dot0, 0u);
+        if (tid == 0u) s_bcast_scalars[1] = tot_dot0;
+        barrier();
+        float tot_sq1  = workgroup_sum(sq1, 0u);
+        if (tid == 0u) s_bcast_scalars[2] = tot_sq1;
+        barrier();
+        float tot_dot1 = workgroup_sum(dot1, 0u);
+        if (tid == 0u) {
+            float l0 = s_bcast_scalars[1] * inversesqrt(s_bcast_scalars[0] / float(D_MODEL) + pc.rms_eps);
+            float l1 = tot_dot1           * inversesqrt(s_bcast_scalars[2] / float(D_MODEL) + pc.rms_eps);
+            float ml = max(l0, l1);
+            float e0 = exp(l0 - ml);
+            float e1 = exp(l1 - ml);
+            float inv_e = 1.0 / (e0 + e1);
+            s_bcast_scalars[0] = e0 * inv_e;
+            s_bcast_scalars[1] = e1 * inv_e;
+        }
+        barrier();
+
+        const float w0 = s_bcast_scalars[0];
+        const float w1 = s_bcast_scalars[1];
+        float msg_in[STRIDE_N];
+        float msg_sq = 0.0;
+
+        [[unroll]]
+        for (uint s = 0u; s < STRIDE_N; ++s) {
+            msg_in[s] = bf16_to_f32(f32_to_bf16(w0 * p0[s] + w1 * p1[s]));
+            msg_sq += msg_in[s] * msg_in[s];
+        }
+
+        float tot_msg_sq = workgroup_sum(msg_sq, 0u);
+        if (tid == 0u) {
+            s_bcast_scalars[0] = inversesqrt(tot_msg_sq / float(D_MODEL) + pc.rms_eps);
+        }
+        barrier();
+
+        const float msg_inv_rms = s_bcast_scalars[0];
+        [[unroll]]
+        for (uint s = 0u; s < STRIDE_N; ++s) {
+            const uint c = tid + s * 256u;
+            // Stage normalized message source into LDS so all 8 waves can project 8 rows each
+            s_vec[c] = bf16_to_f32(f32_to_bf16(msg_in[s] * msg_inv_rms * pc.msg_rms_weight.v[c]));
+        }
+        barrier();
+
+        // 4b. Cooperative Rank-64 Down-Projection: [64, 2304] x [2304] -> s_rank64[64]
+        // 8 waves * 8 rows/wave = 64 rows; 32 lanes/wave stride across 2304 (72 MACs/lane!)
+        const uint wave_id = gl_SubgroupID;
+        const uint lane_id = gl_SubgroupInvocationID;
+
+        [[unroll]]
+        for (uint r_off = 0u; r_off < 8u; ++r_off) {
+            const uint r = wave_id * 8u + r_off; // 0..63
+            const uint row_base = r * D_MODEL;
+            float acc = 0.0;
+
+            for (uint c = lane_id; c < D_MODEL; c += 32u) {
+                acc += bf16_to_f32(pc.msg_w_down.v[row_base + c]) * s_vec[c];
+            }
+            float row_dot = subgroupAdd(acc);
+            if (lane_id == 0u) {
+                s_rank64[r] = bf16_to_f32(f32_to_bf16(row_dot));
+            }
+        }
+        barrier();
+
+        // 4c. Rank-64 Up-Projection [2304, 64] + NON-CONTRACTED FP32 Gate Merge
+        [[unroll]]
+        for (uint s = 0u; s < STRIDE_N; ++s) {
+            const uint c = tid + s * 256u;
+            const uint up_base = c * RANK_MSG;
+            float msg_up = 0.0;
+
+            [[unroll]]
+            for (uint r = 0u; r < RANK_MSG; ++r) {
+                msg_up += bf16_to_f32(pc.msg_w_up.v[up_base + r]) * s_rank64[r];
+            }
+            float msg_val  = bf16_to_f32(f32_to_bf16(msg_up));
+            float base_val = bf16_to_f32(f32_to_bf16(h_normed[s]));
+
+            // CRITICAL: `precise` emits OpNoContraction in SPIR-V so RADV ACO uses
+            // discrete v_mul_f32 + v_add_f32 instead of v_fma_f32, matching Inkling reference!
+            precise float term_keep = pc.msg_gate_keep.v[c] * base_val;
+            precise float term_add  = pc.msg_gate_add.v[c]  * msg_val;
+            precise float merged    = term_keep + term_add;
+
+            h_normed[s] = merged;
+        }
+    }
+
+    // Write final sublayer input [M, 2304] in BF16 (or quantize directly to Q8_1 here!)
+    [[unroll]]
+    for (uint s = 0u; s < STRIDE_N; ++s) {
+        const uint c = tid + s * 256u;
+        pc.out_normed.v[tok_base + c] = f32_to_bf16(h_normed[s]);
+    }
+}

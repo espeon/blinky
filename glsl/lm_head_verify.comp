@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Single thread / Wave32 state-advance kernel after per-block argmax reduction
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar) buffer StepStateBuf {
+    uint cur_pos;
+    uint active_m;
+    uint accepted_len;
+    uint next_tokens[8]; // On entry: [anchor, d_1..d_7]. On exit: [out_0..out_{accepted_len-1}]
+};
+layout(buffer_reference, scalar) readonly buffer ArgmaxBuf {
+    uint target_top1[8]; // Argmax over [0..200057] after 30.0*tanh(logit/30.0) for m = 0..7
+};
+
+layout(push_constant, scalar) uniform PushVerify {
+    StepStateBuf step_state;
+    ArgmaxBuf    argmax_buf;
+} pc;
+
+void main() {
+    const uint M = pc.step_state.active_m;
+
+    // Compare target predictions t_pred[m] against drafted token next_tokens[m + 1]
+    uint acc = 0u;
+    for (uint m = 0u; m + 1u < M; ++m) {
+        uint pred  = pc.argmax_buf.target_top1[m];
+        uint draft = pc.step_state.next_tokens[m + 1u];
+        if (pred == draft) {
+            pc.step_state.next_tokens[m] = pred;
+            acc += 1u;
+        } else {
+            // First mismatch: emit target's corrected token & stop!
+            pc.step_state.next_tokens[m] = pred;
+            pc.step_state.accepted_len   = acc + 1u;
+            pc.step_state.cur_pos       += acc + 1u;
+            return;
+        }
+    }
+
+    // All M-1 drafts accepted! Emit the bonus token from target_top1[M - 1]
+    pc.step_state.next_tokens[M - 1u] = pc.argmax_buf.target_top1[M - 1u];
+    pc.step_state.accepted_len        = M;
+    pc.step_state.cur_pos            += M;
+}

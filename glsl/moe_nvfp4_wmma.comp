@@ -1,0 +1,163 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// 4 Wave32 subgroups = 128 threads -> computes a [16 (M-bucket) x 64 (N)] output tile!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const float E2M1_LUT[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+
+layout(buffer_reference, scalar) readonly buffer Bf16RoBuf { uint16_t v[]; };
+layout(buffer_reference, scalar) readonly buffer U32RoBuf  { uint v[]; };
+layout(buffer_reference, scalar) readonly buffer U8RoBuf   { uint8_t v[]; };
+layout(buffer_reference, scalar) readonly buffer F32RoBuf  { float v[]; };
+layout(buffer_reference, scalar) buffer F32AtomBuf         { float v[]; };
+
+layout(buffer_reference, scalar) readonly buffer BucketBuf {
+    uint gate_up_x; uint gate_up_y; uint gate_up_z;
+    uint down_x;    uint down_y;    uint down_z;
+    uint active_expert_ids[128];
+    uint expert_tile_offs[129];
+    uint expert_tok_counts[128];
+    uint bucket_tok_idx[256 * 16];
+    float bucket_tok_w[256 * 16];
+};
+
+layout(push_constant, scalar) uniform PushMoeWmma {
+    BucketBuf buckets;
+    Bf16RoBuf act_bf16;      // [M, K] bf16 input
+    U32RoBuf  w_data;        // [128, N, K] NVFP4 (or MXFP8) row-major
+    U8RoBuf   w_scale;       // [128, N, K/16] E4M3 (or [128, N, K/32] E8M0)
+    F32RoBuf  w_gscale;      // [128] fp32
+    F32AtomBuf out_f32;      // [M, N] fp32 output buffer
+    uint      num_uniq_exp;  // Upper bound (128) for binary search of mtile -> expert
+    uint      K;
+    uint      N;
+    uint      quant_format;  // 0 = NVFP4, 1 = MXFP8
+    uint      apply_weight;  // 0 = Gate/Up raw write to bucket scratch, 1 = weighted scatter-add
+} pc;
+
+float bf16_to_f32(uint16_t b) { return uintBitsToFloat(uint(b) << 16); }
+float decode_e4m3(uint b) {
+    uint sign = (b & 0x80u) << 24;
+    uint exp  = (b >> 3) & 0x0Fu;
+    uint mant = b & 0x07u;
+    if (exp == 0u) return (sign != 0u ? -1.0 : 1.0) * float(mant) * (1.0 / 512.0);
+    return uintBitsToFloat(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+// Shared tiles for cooperative matrix load: A is [16, 16] row-major, B_w is [4 waves][16 N, 16 K] col-major!
+shared float16_t s_A[16 * 16];
+shared float16_t s_B[4][16 * 16]; // Stored as B_colmajor[n * 16 + k] = B^T for gl_CooperativeMatrixLayoutColumnMajor
+shared float     s_C[4][16 * 16];
+shared uint      s_exp_id;
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x; // 0..127
+    const uint wave_id = gl_SubgroupID;          // 0..3
+    const uint lane    = gl_SubgroupInvocationID;// 0..31
+    const uint mtile   = gl_WorkGroupID.y;       // Indirect grid_y: 0..total_mtiles-1
+    const uint n_base  = gl_WorkGroupID.x * 64u + wave_id * 16u;
+
+    // Thread 0 resolves which active expert owns `mtile` via prefix-sum table
+    if (tid == 0u) {
+        uint found = 0u;
+        for (uint u = 0u; u < 128u; ++u) {
+            if (mtile >= pc.buckets.expert_tile_offs[u] && mtile < pc.buckets.expert_tile_offs[u + 1u]) {
+                found = pc.buckets.active_expert_ids[u];
+                break;
+            }
+        }
+        s_exp_id = found;
+    }
+    barrier();
+
+    const uint  exp_id = s_exp_id;
+    const float gscale = pc.w_gscale.v[exp_id];
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // Sweep along K in 16-element tiles (matches NVFP4 block size 16 1-to-1!)
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        // 1. Cooperatively gather [16, 16] token activations into s_A (2 elements per thread)
+        [[unroll]]
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            uint r_m   = idx >> 4;
+            uint c_k   = idx & 15u;
+            uint tok_m = pc.buckets.bucket_tok_idx[mtile * 16u + r_m];
+            float val  = (tok_m != 0xFFFFFFFFu)
+                       ? bf16_to_f32(pc.act_bf16.v[tok_m * pc.K + k0 + c_k])
+                       : 0.0;
+            s_A[idx] = float16_t(val);
+        }
+
+        // 2. Each Wave32 unpacks its [16 (N), 16 (K)] expert weight block into s_B[wave_id]
+        // 32 lanes -> 2 half-rows per wave: lane / 2 = row_n (0..15), (lane & 1) * 8 = 8 K-weights!
+        const uint r_n      = lane >> 1;
+        const uint k_half   = (lane & 1u) * 8u;
+        const uint full_row = exp_id * pc.N + (n_base + r_n);
+
+        if (pc.quant_format == 0u) {
+            // NVFP4: 1 u32 holds 8 E2M1 nibbles; 1 E4M3 scale covers all 16 K elements!
+            uint  b16   = k0 >> 4;
+            uint  packed = pc.w_data.v[full_row * (pc.K / 8u) + b16 * 2u + (lane & 1u)];
+            float s_blk  = decode_e4m3(uint(pc.w_scale.v[full_row * (pc.K / 16u) + b16])) * gscale;
+
+            [[unroll]]
+            for (uint j = 0u; j < 8u; ++j) {
+                uint  nib  = (packed >> (j * 4u)) & 0x0Fu;
+                float mag  = E2M1_LUT[nib & 7u];
+                float wval = (((nib & 8u) != 0u) ? -mag : mag) * s_blk;
+                // Column-major B[k, n] -> stride 16 along k so column n is contiguous at r_n * 16 + k
+                s_B[wave_id][r_n * 16u + k_half + j] = float16_t(wval);
+            }
+        } else {
+            // MXFP8: 8 E4M3 bytes = two u32s; 1 E8M0 scale covers 32 K elements
+            uint  b32   = k0 >> 5;
+            float s_blk = uintBitsToFloat(uint(pc.w_scale.v[full_row * (pc.K / 32u) + b32]) << 23);
+            uint  u_off = full_row * (pc.K / 4u) + (k0 >> 2) + (lane & 1u) * 2u;
+            uint  w_lo  = pc.w_data.v[u_off + 0u];
+            uint  w_hi  = pc.w_data.v[u_off + 1u];
+
+            [[unroll]]
+            for (uint j = 0u; j < 4u; ++j) {
+                s_B[wave_id][r_n * 16u + k_half + j]      = float16_t(decode_e4m3((w_lo >> (j * 8u)) & 0xFFu) * s_blk);
+                s_B[wave_id][r_n * 16u + k_half + 4u + j] = float16_t(decode_e4m3((w_hi >> (j * 8u)) & 0xFFu) * s_blk);
+            }
+        }
+        barrier();
+
+        // 3. Issue RDNA 3.5 v_wmma_f32_16x16x16_f16!
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        coopMatLoad(matA, s_A, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, s_B[wave_id], 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(matA, matB, acc);
+        barrier();
+    }
+
+    // 4. Store 16x16 tile out (either bucket-indexed intermediate or weighted token output)
+    coopMatStore(acc, s_C[wave_id], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (uint idx = lane; idx < 256u; idx += 32u) {
+        uint r_m = idx >> 4;
+        uint c_n = idx & 15u;
+        if (pc.apply_weight == 0u) {
+            pc.out_f32.v[(mtile * 16u + r_m) * pc.N + (n_base + c_n)] = s_C[wave_id][idx];
+        } else {
+            uint tok_m = pc.buckets.bucket_tok_idx[mtile * 16u + r_m];
+            if (tok_m != 0xFFFFFFFFu) {
+                float rw = pc.buckets.bucket_tok_w[mtile * 16u + r_m];
+                // Note: run a non-atomic bucket-gather reduction or VK_EXT_shader_atomic_float atomicAdd
+                pc.out_f32.v[(mtile * 16u + r_m) * pc.N + (n_base + c_n)] = s_C[wave_id][idx] * rw;
+            }
+        }
+    }
+}
